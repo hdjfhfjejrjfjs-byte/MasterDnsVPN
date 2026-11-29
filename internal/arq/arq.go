@@ -20,6 +20,7 @@ import (
 	"time"
 
 	Enums "masterdnsvpn-go/internal/enums"
+	"masterdnsvpn-go/internal/rustbridge"
 )
 
 // StreamState mirrors Python's Stream_State enum
@@ -131,12 +132,8 @@ type ARQ struct {
 	mtu             int
 	compressionType uint8
 
-	// Sequence and buffers
-	sndNxt        uint16
-	rcvNxt        uint16
-	sndBuf        map[uint16]*arqDataItem
-	rcvBuf        map[uint16][]byte
-	controlSndBuf map[uint32]*arqControlItem // key: ptype << 24 | sn << 8 | fragID
+	// Rust-backed ARQ core (sndBuf, rcvBuf, controlSndBuf, adaptive RTO, NACK & rtx)
+	core *rustbridge.ArqCore
 
 	// Stream lifecycle and flags
 	state        StreamState
@@ -202,17 +199,12 @@ type ARQ struct {
 	controlMaxRto            time.Duration
 	controlMaxRetries        int
 	controlPacketTTL         time.Duration
-	dataAdaptiveRTO          adaptiveRTOState
-	controlAdaptiveRTO       adaptiveRTOState
 	dataNackMaxGap           int
 	dataNackInitialDelay     time.Duration
 	dataNackRepeatInterval   time.Duration
 
 	// Virtual streams do not emit local close side effects.
 	isVirtual bool
-
-	firstDataNackSeen map[uint16]time.Time
-	lastDataNackSent  map[uint16]time.Time
 
 	// Concurrency
 	ctx            context.Context
@@ -324,8 +316,27 @@ func (a *ARQ) State() StreamState {
 func (a *ARQ) HasPendingSequence(sn uint16) bool {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
-	_, ok := a.sndBuf[sn]
-	return ok
+	return a.core.HasSnd(sn)
+}
+
+func (a *ARQ) sndBufLenLocked() int {
+	n, _, _, _, _, _ := a.core.Counts()
+	return n
+}
+
+func (a *ARQ) rcvBufLenLocked() int {
+	_, n, _, _, _, _ := a.core.Counts()
+	return n
+}
+
+func (a *ARQ) controlSndBufLenLocked() int {
+	_, _, n, _, _, _ := a.core.Counts()
+	return n
+}
+
+func (a *ARQ) rcvNxtLocked() uint16 {
+	_, _, _, _, _, rn := a.core.Counts()
+	return rn
 }
 
 // NewARQ instantiates a pristine reliable streaming overlay suitable for client or server
@@ -347,10 +358,6 @@ func NewARQ(streamID uint16, sessionID uint8, enqueuer PacketEnqueuer, localConn
 		localConn: localConn,
 		logger:    logger,
 		mtu:       mtu,
-
-		sndBuf:        make(map[uint16]*arqDataItem),
-		rcvBuf:        make(map[uint16][]byte),
-		controlSndBuf: make(map[uint32]*arqControlItem),
 
 		state:        StateOpen,
 		lastActivity: time.Now(),
@@ -375,10 +382,8 @@ func NewARQ(streamID uint16, sessionID uint8, enqueuer PacketEnqueuer, localConn
 		dataNackInitialDelay:     time.Duration(maxF(0.0, cfg.DataNackInitialDelaySeconds) * float64(time.Second)),
 		dataNackRepeatInterval:   time.Duration(maxF(0.1, cfg.DataNackRepeatSeconds) * float64(time.Second)),
 
-		isVirtual:         cfg.IsVirtual,
-		compressionType:   cfg.CompressionType,
-		firstDataNackSeen: make(map[uint16]time.Time),
-		lastDataNackSent:  make(map[uint16]time.Time),
+		isVirtual:       cfg.IsVirtual,
+		compressionType: cfg.CompressionType,
 
 		rxChan: make(chan rxPayload, func() int {
 			if cfg.InboundQueueSize > 0 {
@@ -407,9 +412,27 @@ func NewARQ(streamID uint16, sessionID uint8, enqueuer PacketEnqueuer, localConn
 	userControlMaxRto := maxF(0.05, cfg.ControlMaxRTO)
 	a.controlMaxRto = time.Duration(userControlMaxRto * float64(time.Second))
 	a.controlRto = time.Duration(minF(maxF(0.05, cfg.ControlRTO), userControlMaxRto) * float64(time.Second))
-	a.dataAdaptiveRTO = adaptiveRTOState{currentBase: a.rto}
-	a.controlAdaptiveRTO = adaptiveRTOState{currentBase: a.controlRto}
 	a.IsClient = cfg.IsClient
+
+	a.core = rustbridge.NewArqCore(rustbridge.ArqCoreConfig{
+		WindowSize:                a.windowSize,
+		ReceiveWindowSize:         a.receiveWindowSize,
+		Limit:                     a.limit,
+		RTO:                       a.rto,
+		MaxRTO:                    a.maxRTO,
+		DataPacketTTL:             a.dataPacketTTL,
+		MaxDataRetries:            a.maxDataRetries,
+		EnableControlReliability:  a.enableControlReliability,
+		ControlRTO:                a.controlRto,
+		ControlMaxRTO:             a.controlMaxRto,
+		ControlMaxRetries:         a.controlMaxRetries,
+		ControlPacketTTL:          a.controlPacketTTL,
+		DataNackMaxGap:            a.dataNackMaxGap,
+		DataNackInitialDelay:      a.dataNackInitialDelay,
+		DataNackRepeatInterval:    a.dataNackRepeatInterval,
+		SetupControlSynType:       Enums.PACKET_STREAM_SYN,
+		SetupControlSocks5SynType: Enums.PACKET_SOCKS5_SYN,
+	})
 
 	a.ctx, a.cancel = context.WithCancel(context.Background())
 	return a
@@ -578,7 +601,7 @@ func (a *ARQ) waitWindowNotFull() {
 
 	for {
 		a.mu.RLock()
-		sndBufLen := len(a.sndBuf)
+		sndBufLen := a.sndBufLenLocked()
 		if sndBufLen < a.limit || a.closed {
 			a.mu.RUnlock()
 			return
@@ -639,53 +662,29 @@ func (a *ARQ) isClosed() bool {
 // clearAllQueues is used to wipe state instantly (RST / Abort semantics)
 // Caller must hold a.mu.
 func (a *ARQ) clearAllQueues(clearControl bool) {
-	a.sndBuf = make(map[uint16]*arqDataItem)
-	a.rcvBuf = make(map[uint16][]byte)
-	if clearControl {
-		a.controlSndBuf = make(map[uint32]*arqControlItem)
-	}
-	a.clearDataNackStateLocked()
-
+	a.core.ClearAll(clearControl)
 	a.signalWindowNotFull()
 }
 
-// clearDataNackStateLocked clears data NACK tracking maps.
-// Caller must hold a.mu.
-func (a *ARQ) clearDataNackStateLocked() {
-	clear(a.firstDataNackSeen)
-	clear(a.lastDataNackSent)
-}
-
 func (a *ARQ) clearOutboundStateLocked(clearControl bool) {
+	sndKeys, nackKeys := a.core.ClearOutbound(clearControl)
 	if remover, ok := a.enqueuer.(queuedDataRemover); ok {
-		for sn := range a.sndBuf {
+		for _, sn := range sndKeys {
 			remover.RemoveQueuedData(sn)
 		}
 	}
 
 	if nackRemover, ok := a.enqueuer.(queuedDataNackRemover); ok {
-		for sn := range a.lastDataNackSent {
+		for _, sn := range nackKeys {
 			nackRemover.RemoveQueuedDataNack(sn)
 		}
 	}
 
-	a.sndBuf = make(map[uint16]*arqDataItem)
-	if clearControl {
-		a.controlSndBuf = make(map[uint32]*arqControlItem)
-	}
-	a.clearDataNackStateLocked()
 	a.signalWindowNotFull()
 }
 
 func (a *ARQ) contiguousReadyLocked() int {
-	ready := 0
-	for sn := a.rcvNxt; ; sn++ {
-		if _, exists := a.rcvBuf[sn]; !exists {
-			break
-		}
-		ready++
-	}
-	return ready
+	return a.core.RcvContiguousReady()
 }
 
 func formatAgoFrom(now time.Time, ts time.Time) string {
@@ -704,30 +703,24 @@ func formatDeadlineDelta(now time.Time, deadline time.Time) string {
 }
 
 func (a *ARQ) currentDataBaseRTO() time.Duration {
-	base := a.dataAdaptiveRTO.currentBase
-	if base <= 0 {
-		return a.rto
-	}
-	return clampDuration(base, a.rto, a.maxRTO)
+	_, base := a.core.RTOInfo(false)
+	return base
 }
 
 func (a *ARQ) currentControlBaseRTO() time.Duration {
-	base := a.controlAdaptiveRTO.currentBase
-	if base <= 0 {
-		return a.controlRto
-	}
-	return clampDuration(base, a.controlRto, a.controlMaxRto)
+	_, base := a.core.RTOInfo(true)
+	return base
 }
 
 func (a *ARQ) noteSuccessfulDataSample(sample time.Duration) {
 	a.mu.Lock()
-	a.dataAdaptiveRTO = updateAdaptiveRTO(a.dataAdaptiveRTO, sample, a.rto, a.maxRTO)
+	a.core.NoteRTOSample(false, sample)
 	a.mu.Unlock()
 }
 
 func (a *ARQ) noteSuccessfulControlSample(sample time.Duration) {
 	a.mu.Lock()
-	a.controlAdaptiveRTO = updateAdaptiveRTO(a.controlAdaptiveRTO, sample, a.controlRto, a.controlMaxRto)
+	a.core.NoteRTOSample(true, sample)
 	a.mu.Unlock()
 }
 
@@ -737,22 +730,8 @@ func (a *ARQ) NoteTXPacketDequeued(packetType uint8, sequenceNum uint16, fragmen
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
-	switch packetType {
-	case Enums.PACKET_STREAM_DATA, Enums.PACKET_STREAM_RESEND:
-		if info, exists := a.sndBuf[sequenceNum]; exists {
-			info.LastSentAt = now
-			info.Dispatched = true
-		}
-	default:
-		if !a.enableControlReliability {
-			return
-		}
-		key := uint32(packetType)<<24 | uint32(sequenceNum)<<8 | uint32(fragmentID)
-		if info, exists := a.controlSndBuf[key]; exists {
-			info.LastSentAt = now
-			info.Dispatched = true
-		}
-	}
+	isData := packetType == Enums.PACKET_STREAM_DATA || packetType == Enums.PACKET_STREAM_RESEND
+	a.core.NoteTXDequeued(isData, packetType, sequenceNum, fragmentID, now)
 }
 
 // ---------------------------------------------------------------------
@@ -809,7 +788,7 @@ func (a *ARQ) MarkCloseWriteSent() {
 	a.closeWriteSent = true
 	a.localWriterBroken = true
 	a.localWriteClosed = true
-	a.rcvBuf = make(map[uint16][]byte)
+	a.core.ClearRcvOnly()
 	if a.closeReadReceived {
 		a.setState(StateClosing)
 	}
@@ -825,12 +804,12 @@ func (a *ARQ) MarkCloseWriteReceived() {
 	a.closeWriteReceived = true
 	a.stopLocalRead = true
 
+	sndKeys := a.core.ClearSndOnly()
 	if remover, ok := a.enqueuer.(queuedDataRemover); ok {
-		for sn := range a.sndBuf {
+		for _, sn := range sndKeys {
 			remover.RemoveQueuedData(sn)
 		}
 	}
-	a.sndBuf = make(map[uint16]*arqDataItem)
 	a.signalWindowNotFull()
 	a.mu.Unlock()
 
@@ -857,7 +836,7 @@ func (a *ARQ) maybeInitiateClientCloseReadAfterWriterBreak() {
 		!a.rstReceived &&
 		!a.closeReadSent &&
 		!a.closeReadReceived
-	pendingOutbound := len(a.sndBuf) > 0 || a.localWritePending
+	pendingOutbound := a.sndBufLenLocked() > 0 || a.localWritePending
 	a.mu.Unlock()
 
 	if !shouldInitiate {
@@ -872,14 +851,15 @@ func (a *ARQ) maybeInitiateClientCloseReadAfterWriterBreak() {
 
 func (a *ARQ) tryFinalizeClientLocalDisconnect() {
 	a.mu.Lock()
+	sndLen, rcvLen, _, _, _, _ := a.core.Counts()
 	shouldClose := a.IsClient &&
 		!a.closed &&
 		a.localWriterBroken &&
 		a.closeWriteAcked &&
 		a.closeReadSent &&
 		a.closeReadAcked &&
-		len(a.sndBuf) == 0 &&
-		len(a.rcvBuf) == 0 &&
+		sndLen == 0 &&
+		rcvLen == 0 &&
 		a.pendingInbound == 0 &&
 		!a.localWritePending &&
 		!a.waitingAck &&
@@ -895,7 +875,7 @@ func (a *ARQ) markLocalWriterBroken(reason string) {
 	a.mu.Lock()
 	a.localWriterBroken = true
 	a.localWritePending = false
-	a.rcvBuf = make(map[uint16][]byte)
+	a.core.ClearRcvOnly()
 	a.mu.Unlock()
 }
 
@@ -970,10 +950,10 @@ func (a *ARQ) runFinalAckWatchdog(now time.Time) {
 		!a.closeWriteAcked &&
 		!a.closeWriteReceived &&
 		!a.localWriterBroken &&
-		len(a.rcvBuf) == 0 &&
+		a.rcvBufLenLocked() == 0 &&
 		a.pendingInbound == 0 &&
 		!a.localWritePending &&
-		a.rcvNxt > 0 &&
+		a.rcvNxtLocked() > 0 &&
 		now.Sub(a.lastActivity) >= 2*time.Second &&
 		(a.lastDuplicateAckAt.IsZero() || now.Sub(a.lastDuplicateAckAt) >= 2*time.Second)
 	if !shouldAck {
@@ -981,7 +961,7 @@ func (a *ARQ) runFinalAckWatchdog(now time.Time) {
 		return
 	}
 
-	ackSN := a.rcvNxt - 1
+	ackSN := a.rcvNxtLocked() - 1
 	lastActivityAgo := now.Sub(a.lastActivity).Round(time.Millisecond)
 	a.lastDuplicateAckAt = now
 	a.mu.Unlock()
@@ -1003,14 +983,14 @@ func (a *ARQ) runFinalAckWatchdog(now time.Time) {
 
 func (a *ARQ) clearTrackedControlPacket(packetType uint8, sequenceNum uint16, fragmentID uint8) {
 	a.mu.Lock()
-	delete(a.controlSndBuf, uint32(packetType)<<24|uint32(sequenceNum)<<8|uint32(fragmentID))
+	a.core.CtrlClearKey(packetType, sequenceNum, fragmentID)
 	a.mu.Unlock()
 }
 
 func (a *ARQ) tryFinalizeRemoteEOF() {
 	a.mu.Lock()
 	waitingForCloseReadAck := a.waitingAck && a.waitingAckFor == Enums.PACKET_STREAM_CLOSE_READ
-	receiveDrained := (len(a.rcvBuf) == 0 && a.pendingInbound == 0) || a.localWriterBroken
+	receiveDrained := (a.rcvBufLenLocked() == 0 && a.pendingInbound == 0) || a.localWriterBroken
 	writeSideSettled := (!a.localWriterBroken && (!a.closeWriteSent || a.closeWriteAcked)) ||
 		(a.localWriterBroken && (a.closeWriteAcked || a.closeWriteReceived))
 	shouldClose := !a.closed &&
@@ -1037,7 +1017,7 @@ func (a *ARQ) tryFinalizePeerResetDrain() bool {
 	}
 
 	contiguousReady := a.contiguousReadyLocked()
-	rcvBufLen := len(a.rcvBuf)
+	rcvBufLen := a.rcvBufLenLocked()
 	pendingInbound := a.pendingInbound
 	localWritePending := a.localWritePending
 	a.mu.Unlock()
@@ -1165,20 +1145,7 @@ func (a *ARQ) ioLoop() {
 			now := time.Now()
 			a.mu.Lock()
 			a.lastActivity = now
-			sn := a.sndNxt
-			a.sndNxt++
-			currentRTO := a.currentDataBaseRTO()
-			a.sndBuf[sn] = &arqDataItem{
-				Data:            raw,
-				CreatedAt:       now,
-				LastSentAt:      time.Time{},
-				Dispatched:      false,
-				Retries:         0,
-				CurrentRTO:      currentRTO,
-				SampleEligible:  true,
-				CompressionType: a.compressionType,
-				TTL:             0,
-			}
+			sn, _ := a.core.SndInsertNext(raw, a.compressionType, 0, now)
 			a.mu.Unlock()
 
 			ok := a.enqueuer.PushTXPacket(
@@ -1188,10 +1155,7 @@ func (a *ARQ) ioLoop() {
 			)
 			if !ok {
 				a.mu.Lock()
-				if info, exists := a.sndBuf[sn]; exists {
-					info.Dispatched = true
-					info.LastSentAt = time.Now().Add(-info.CurrentRTO)
-				}
+				a.core.SndMarkEnqueueFailed(sn, time.Now())
 				a.mu.Unlock()
 			}
 		}
@@ -1285,7 +1249,7 @@ func (a *ARQ) deferTerminalPacket(reason string, packetType uint8) {
 	}
 	a.resetDrainTrackingLocked(time.Now())
 
-	sndBufLen := len(a.sndBuf)
+	sndBufLen := a.sndBufLenLocked()
 	a.mu.Unlock()
 
 	if sndBufLen == 0 {
@@ -1308,7 +1272,7 @@ func (a *ARQ) settleTerminalDrain() {
 	}
 
 	switch {
-	case len(a.sndBuf) == 0:
+	case a.sndBufLenLocked() == 0:
 		shouldEmit = true
 		packetType = a.deferredPacket
 		reason = a.deferredReason
@@ -1441,7 +1405,8 @@ func (a *ARQ) retransmitLoop() {
 
 		baseInterval := max(rtoFactor/3, 50*time.Millisecond)
 
-		hasPending := len(a.sndBuf) > 0 || (a.enableControlReliability && len(a.controlSndBuf) > 0)
+		sndLen, _, ctrlLen, _, _, _ := a.core.Counts()
+		hasPending := sndLen > 0 || (a.enableControlReliability && ctrlLen > 0)
 		a.mu.Unlock()
 
 		interval := baseInterval
@@ -1571,10 +1536,10 @@ func (a *ARQ) processReceivedData(sn uint16, data []byte) {
 	}
 
 	a.lastActivity = now
-	diff := sn - a.rcvNxt
+	status := a.core.RcvInsert(sn, data)
+	a.mu.Unlock()
 
-	if diff >= 32768 {
-		a.mu.Unlock()
+	if status == 0 {
 		a.enqueuer.PushTXPacket(
 			Enums.DefaultPacketPriority(Enums.PACKET_STREAM_DATA_ACK),
 			Enums.PACKET_STREAM_DATA_ACK,
@@ -1582,22 +1547,9 @@ func (a *ARQ) processReceivedData(sn uint16, data []byte) {
 		)
 		return
 	}
-
-	if int(diff) > a.receiveWindowSize {
-		a.mu.Unlock()
+	if status == 1 {
 		return
 	}
-
-	_, exists := a.rcvBuf[sn]
-	if !exists && len(a.rcvBuf) >= a.receiveWindowSize && sn != a.rcvNxt {
-		a.mu.Unlock()
-		return
-	}
-
-	if !exists {
-		a.rcvBuf[sn] = data
-	}
-	a.mu.Unlock()
 
 	a.enqueuer.PushTXPacket(
 		Enums.DefaultPacketPriority(Enums.PACKET_STREAM_DATA_ACK),
@@ -1605,8 +1557,10 @@ func (a *ARQ) processReceivedData(sn uint16, data []byte) {
 		sn, 0, 0, 0, 0, nil,
 	)
 
-	if !exists {
-		a.clearSentDataNack(sn)
+	if status == 3 {
+		if remover, ok := a.enqueuer.(queuedDataNackRemover); ok {
+			remover.RemoveQueuedDataNack(sn)
+		}
 	}
 	a.maybeSendDataNacks(sn)
 	a.signalFlushReady()
@@ -1621,19 +1575,11 @@ func (a *ARQ) processReceivedDataBatch(batch []rxPayload) {
 func (a *ARQ) writeLoop() {
 	defer a.wg.Done()
 
-	const maxRetainedMergeBuf = 256 * 1024
-
-	var mergeBuf []byte              // reusable merge buffer across iterations
-	toWrite := make([][]byte, 0, 16) // reusable slice for contiguous chunks
-
 	for {
 		// Check rcvBuf before blocking — signals may have been coalesced
 		// while we were writing, so data can be ready without a new signal.
 		a.mu.RLock()
-		hasReady := false
-		if _, ok := a.rcvBuf[a.rcvNxt]; ok {
-			hasReady = true
-		}
+		hasReady := a.core.RcvHasReady()
 		a.mu.RUnlock()
 
 		if !hasReady {
@@ -1661,21 +1607,12 @@ func (a *ARQ) writeLoop() {
 				return
 			}
 
-			toWrite = toWrite[:0]
-			for {
-				data, exists := a.rcvBuf[a.rcvNxt]
-				if !exists {
-					break
-				}
-				toWrite = append(toWrite, data)
-				delete(a.rcvBuf, a.rcvNxt)
-				a.rcvNxt++
-			}
-			a.localWritePending = len(toWrite) > 0
+			drainedChunks, merged := a.core.RcvDrainContiguous()
+			a.localWritePending = drainedChunks > 0
 			conn := a.localConn
 			a.mu.Unlock()
 
-			if len(toWrite) == 0 {
+			if drainedChunks == 0 {
 				a.mu.Lock()
 				cr := a.closeReadReceived
 				rstReceived := a.rstReceived
@@ -1691,31 +1628,6 @@ func (a *ARQ) writeLoop() {
 				break
 			}
 
-			// Coalesce contiguous chunks into a single write to reduce syscalls.
-			if len(toWrite) > 1 {
-				totalSize := 0
-				for _, chunk := range toWrite {
-					totalSize += len(chunk)
-				}
-
-				merged := mergeBuf
-				if totalSize <= maxRetainedMergeBuf {
-					if cap(merged) >= totalSize {
-						merged = merged[:0]
-					} else {
-						merged = make([]byte, 0, totalSize)
-					}
-					mergeBuf = merged
-				} else {
-					merged = make([]byte, 0, totalSize)
-				}
-				for _, chunk := range toWrite {
-					merged = append(merged, chunk...)
-				}
-				toWrite = toWrite[:1]
-				toWrite[0] = merged
-			}
-
 			shouldExit := false
 			recheckClose := false
 			func() {
@@ -1728,8 +1640,8 @@ func (a *ARQ) writeLoop() {
 					}
 				}()
 
-				for _, chunk := range toWrite {
-					remaining := chunk
+				{
+					remaining := merged
 					transientRetries := 0
 					for len(remaining) > 0 {
 						if wd, ok := conn.(writeDeadlineSetter); ok {
@@ -1829,24 +1741,9 @@ func (a *ARQ) ReceiveAck(packetType uint8, sn uint16) bool {
 	a.mu.Lock()
 	now := time.Now()
 	a.lastActivity = now
-	handled := false
-	shouldSignalWindow := false
-	var sample time.Duration
-	sampleEligible := false
-
-	if info, exists := a.sndBuf[sn]; exists {
-		if info.SampleEligible && info.Dispatched && !info.LastSentAt.IsZero() {
-			sample = now.Sub(info.LastSentAt)
-			sampleEligible = true
-		}
-		delete(a.sndBuf, sn)
-		if a.deferredClose || a.state == StateDraining {
-			a.noteDrainProgressLocked(now)
-		}
-		if len(a.sndBuf) < a.limit {
-			shouldSignalWindow = true
-		}
-		handled = true
+	handled, shouldSignalWindow, sampleEligible, sample := a.core.SndAck(sn, now)
+	if handled && (a.deferredClose || a.state == StateDraining) {
+		a.noteDrainProgressLocked(now)
 	}
 	a.mu.Unlock()
 
@@ -1878,42 +1775,21 @@ func (a *ARQ) HandleDataNack(sn uint16) bool {
 	now := time.Now()
 	a.mu.Lock()
 	a.lastActivity = now
-	info, exists := a.sndBuf[sn]
-	if !exists {
-		a.mu.Unlock()
-		return false
-	}
-	prevNackSentAt := info.LastNackSentAt
-	if !prevNackSentAt.IsZero() && now.Sub(prevNackSentAt) < a.dataNackRepeatInterval {
-		a.mu.Unlock()
-		return false
-	}
-	info.LastNackSentAt = now
-
-	data := append([]byte(nil), info.Data...)
-	compressionType := info.CompressionType
-	ttl := info.TTL
+	okPrep, prevNs, compressionType, ttl, data := a.core.SndNackPrepare(sn, now)
 	a.mu.Unlock()
+	if !okPrep {
+		return false
+	}
 
 	ok := a.enqueuer.PushTXPacket(
 		Enums.DefaultPacketPriority(Enums.PACKET_STREAM_RESEND),
 		Enums.PACKET_STREAM_RESEND,
 		sn, 0, 0, compressionType, ttl, data,
 	)
-	if !ok {
-		a.mu.Lock()
-		if info, exists := a.sndBuf[sn]; exists && info.LastNackSentAt.Equal(now) {
-			info.LastNackSentAt = prevNackSentAt
-		}
-		a.mu.Unlock()
-		return false
-	}
 	a.mu.Lock()
-	if info, exists := a.sndBuf[sn]; exists {
-		info.SampleEligible = false
-	}
+	a.core.SndNackFinish(sn, ok, now, prevNs)
 	a.mu.Unlock()
-	return true
+	return ok
 }
 
 func (a *ARQ) maybeSendDataNacks(sn uint16) {
@@ -1921,66 +1797,16 @@ func (a *ARQ) maybeSendDataNacks(sn uint16) {
 		return
 	}
 
-	a.mu.RLock()
-	rcvNxt := a.rcvNxt
-	closed := a.closed
-	a.mu.RUnlock()
-	if closed {
-		return
-	}
-
-	diff := sn - rcvNxt
-	if diff == 0 || diff >= 32768 {
-		return
-	}
-
+	now := time.Now()
 	a.mu.Lock()
-	a.pruneDataNackStateLocked(rcvNxt)
+	if a.closed {
+		a.mu.Unlock()
+		return
+	}
+	missingSeqs := a.core.NackOnReceive(sn, now)
 	a.mu.Unlock()
 
-	windowSpan := uint16(a.dataNackMaxGap)
-	a.mu.RLock()
-	missingSeqs := make([]uint16, 0, a.dataNackMaxGap)
-	if diff <= windowSpan {
-		for missing := rcvNxt; missing != sn; missing++ {
-			if _, buffered := a.rcvBuf[missing]; buffered {
-				continue
-			}
-			missingSeqs = append(missingSeqs, missing)
-		}
-	} else {
-		seen := make(map[uint16]struct{}, maxI(2, a.dataNackMaxGap/20+1))
-		sampleCount := maxI(1, (a.dataNackMaxGap+19)/20) // ~5% of configured gap, at least 1
-
-		for missing, added := rcvNxt, 0; missing != sn && added < sampleCount; missing++ {
-			if _, buffered := a.rcvBuf[missing]; buffered {
-				continue
-			}
-			missingSeqs = append(missingSeqs, missing)
-			seen[missing] = struct{}{}
-			added++
-		}
-
-		frontier := uint16(uint32(rcvNxt) + uint32(windowSpan) - 1)
-		for candidate := frontier; ; candidate-- {
-			if _, buffered := a.rcvBuf[candidate]; !buffered {
-				if _, exists := seen[candidate]; !exists {
-					missingSeqs = append(missingSeqs, candidate)
-				}
-				break
-			}
-			if candidate == rcvNxt {
-				break
-			}
-		}
-	}
-	a.mu.RUnlock()
-
-	now := time.Now()
 	for _, missing := range missingSeqs {
-		if !a.shouldSendDataNack(missing, now) {
-			continue
-		}
 		if !a.enqueuer.PushTXPacket(
 			Enums.DefaultPacketPriority(Enums.PACKET_STREAM_DATA_NACK),
 			Enums.PACKET_STREAM_DATA_NACK,
@@ -1989,84 +1815,10 @@ func (a *ARQ) maybeSendDataNacks(sn uint16) {
 			a.noteDrainQueueFailure(now)
 			continue
 		}
-		a.noteDataNackSent(missing, now)
+		a.mu.Lock()
+		a.core.NackNoteSent(missing, now)
+		a.mu.Unlock()
 	}
-}
-
-func (a *ARQ) shouldSendDataNack(sn uint16, now time.Time) bool {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-
-	firstSeenAt, exists := a.firstDataNackSeen[sn]
-	if !exists {
-		a.firstDataNackSeen[sn] = now
-		return a.dataNackInitialDelay <= 0
-	}
-	if a.dataNackInitialDelay > 0 && now.Sub(firstSeenAt) < a.dataNackInitialDelay {
-		return false
-	}
-
-	lastSentAt, exists := a.lastDataNackSent[sn]
-	if !exists {
-		return true
-	}
-	return now.Sub(lastSentAt) >= a.dataNackRepeatInterval
-}
-
-func (a *ARQ) noteDataNackSent(sn uint16, now time.Time) {
-	a.mu.Lock()
-	a.lastDataNackSent[sn] = now
-	a.mu.Unlock()
-}
-
-func seqBehind(base uint16, candidate uint16) bool {
-	return candidate != base && uint16(base-candidate) < 32768
-}
-
-func (a *ARQ) pruneDataNackStateLocked(rcvNxt uint16) {
-	for sn := range a.firstDataNackSeen {
-		if seqBehind(rcvNxt, sn) {
-			delete(a.firstDataNackSeen, sn)
-		}
-	}
-	for sn := range a.lastDataNackSent {
-		if seqBehind(rcvNxt, sn) {
-			delete(a.lastDataNackSent, sn)
-		}
-	}
-}
-
-func (a *ARQ) clearSentDataNack(sn uint16) {
-	a.mu.Lock()
-	delete(a.firstDataNackSeen, sn)
-	delete(a.lastDataNackSent, sn)
-	a.mu.Unlock()
-
-	if remover, ok := a.enqueuer.(queuedDataNackRemover); ok {
-		remover.RemoveQueuedDataNack(sn)
-	}
-}
-
-func (a *ARQ) gapRecoveryCandidatesLocked() []uint16 {
-	if a.dataNackMaxGap <= 0 || len(a.rcvBuf) == 0 {
-		return nil
-	}
-	if _, exists := a.rcvBuf[a.rcvNxt]; exists {
-		return nil
-	}
-
-	maxGap := uint16(a.dataNackMaxGap)
-	missingSeqs := make([]uint16, 0, a.dataNackMaxGap)
-	for candidate := a.rcvNxt; ; candidate++ {
-		if uint16(candidate-a.rcvNxt) >= maxGap {
-			break
-		}
-		if _, buffered := a.rcvBuf[candidate]; buffered {
-			continue
-		}
-		missingSeqs = append(missingSeqs, candidate)
-	}
-	return missingSeqs
 }
 
 func (a *ARQ) runGapRecoveryWatchdog(now time.Time) {
@@ -2074,29 +1826,15 @@ func (a *ARQ) runGapRecoveryWatchdog(now time.Time) {
 		return
 	}
 
-	a.mu.RLock()
-	closed := a.closed
-	lastActivity := a.lastActivity
-	rcvNxt := a.rcvNxt
-	missingSeqs := a.gapRecoveryCandidatesLocked()
-	a.mu.RUnlock()
-
-	if closed || len(missingSeqs) == 0 {
-		return
-	}
-
-	if now.Sub(lastActivity) < a.dataNackRepeatInterval {
-		return
-	}
-
 	a.mu.Lock()
-	a.pruneDataNackStateLocked(rcvNxt)
+	if a.closed || now.Sub(a.lastActivity) < a.dataNackRepeatInterval {
+		a.mu.Unlock()
+		return
+	}
+	missingSeqs := a.core.NackGapRecovery(now)
 	a.mu.Unlock()
 
 	for _, missing := range missingSeqs {
-		if !a.shouldSendDataNack(missing, now) {
-			continue
-		}
 		if !a.enqueuer.PushTXPacket(
 			Enums.DefaultPacketPriority(Enums.PACKET_STREAM_DATA_NACK),
 			Enums.PACKET_STREAM_DATA_NACK,
@@ -2104,7 +1842,9 @@ func (a *ARQ) runGapRecoveryWatchdog(now time.Time) {
 		) {
 			continue
 		}
-		a.noteDataNackSent(missing, now)
+		a.mu.Lock()
+		a.core.NackNoteSent(missing, now)
+		a.mu.Unlock()
 	}
 }
 
@@ -2131,49 +1871,16 @@ func (a *ARQ) SendControlPacketWithTTL(packetType uint8, sequenceNum uint16, fra
 		expectedAck = val
 	}
 
-	key := uint32(packetType)<<24 | uint32(sequenceNum)<<8 | uint32(fragmentID)
 	now := time.Now()
 
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if _, exists := a.controlSndBuf[key]; exists {
+	if a.core.CtrlHasKey(packetType, sequenceNum, fragmentID) {
 		return true
 	}
 
-	initialRTO := a.currentControlBaseRTO()
-	if setupControlPacketTypes[packetType] {
-		altRto := 350 * time.Millisecond
-		if altRto < initialRTO {
-			initialRTO = altRto
-		}
-	}
-
 	ok := a.enqueuer.PushTXPacket(priority, packetType, sequenceNum, fragmentID, totalFragments, 0, ttl, copyData)
-
-	dispatchedFlag := false
-	lastSentAt := time.Time{}
-	if !ok {
-		dispatchedFlag = true
-		lastSentAt = now.Add(-initialRTO)
-	}
-
-	a.controlSndBuf[key] = &arqControlItem{
-		PacketType:     packetType,
-		SequenceNum:    sequenceNum,
-		FragmentID:     fragmentID,
-		TotalFragments: totalFragments,
-		AckType:        expectedAck,
-		Payload:        copyData,
-		Priority:       priority,
-		CreatedAt:      now,
-		LastSentAt:     lastSentAt,
-		Dispatched:     dispatchedFlag,
-		Retries:        0,
-		CurrentRTO:     initialRTO,
-		SampleEligible: true,
-		TTL:            ttl,
-	}
-
+	a.core.CtrlInsert(packetType, sequenceNum, fragmentID, totalFragments, expectedAck, priority, ttl, copyData, now, ok)
 	return ok
 }
 
@@ -2257,20 +1964,8 @@ func (a *ARQ) ReceiveControlAck(ackPacketType uint8, sequenceNum uint16, fragmen
 		return false
 	}
 
-	key := uint32(originPtype)<<24 | uint32(sequenceNum)<<8 | uint32(fragmentID)
-	info, tracked := a.controlSndBuf[key]
 	_, isCloseStreamPacket := Enums.GetPacketCloseStream(originPtype)
-	var sample time.Duration
-	sampleEligible := false
-
-	if !tracked && isCloseStreamPacket {
-		for _, info := range a.controlSndBuf {
-			if info.PacketType == originPtype {
-				tracked = true
-				break
-			}
-		}
-	}
+	tracked, sampleEligible, sample := a.core.CtrlAck(originPtype, sequenceNum, fragmentID, isCloseStreamPacket, now)
 
 	waitingFor := a.waitingAckFor
 	isWaitingCloseRead := ackPacketType == Enums.PACKET_STREAM_CLOSE_READ_ACK && waitingFor == Enums.PACKET_STREAM_CLOSE_READ
@@ -2280,22 +1975,6 @@ func (a *ARQ) ReceiveControlAck(ackPacketType uint8, sequenceNum uint16, fragmen
 	if !tracked && !isWaitingCloseRead && !isWaitingCloseWrite && !isWaitingRst {
 		a.mu.Unlock()
 		return false
-	}
-
-	if tracked {
-		if info != nil && info.SampleEligible && info.Dispatched && !info.LastSentAt.IsZero() {
-			sample = now.Sub(info.LastSentAt)
-			sampleEligible = true
-		}
-		if isCloseStreamPacket {
-			for trackedKey, info := range a.controlSndBuf {
-				if info.PacketType == originPtype {
-					delete(a.controlSndBuf, trackedKey)
-				}
-			}
-		} else {
-			delete(a.controlSndBuf, key)
-		}
 	}
 	a.mu.Unlock()
 
@@ -2348,55 +2027,24 @@ func (a *ARQ) checkRetransmits() {
 	}
 
 	a.mu.RLock()
-	var jobs []rtxJob
-	var ttlExpired bool
-	var retryExceeded bool
 	draining := a.deferredClose || a.state == StateDraining
-	drainRTOCap := clampDuration(2*time.Second, a.rto, a.maxRTO)
-
-	for sn, info := range a.sndBuf {
-		if info.TTL > 0 {
-			if now.Sub(info.CreatedAt) >= info.TTL {
-				ttlExpired = true
-				break
-			}
-		} else if now.Sub(info.CreatedAt) >= a.dataPacketTTL && info.Retries >= a.maxDataRetries {
-			retryExceeded = true
-			break
-		}
-
-		effectiveRTO := info.CurrentRTO
-		if draining && effectiveRTO > drainRTOCap {
-			effectiveRTO = drainRTOCap
-		}
-
-		if !info.Dispatched || now.Sub(info.LastSentAt) < effectiveRTO {
-			continue
-		}
-
-		jobs = append(jobs, rtxJob{
-			sn:              sn,
-			data:            info.Data,
-			compressionType: info.CompressionType,
-		})
-	}
+	scanStatus, jobs := a.core.ScanDataRetransmits(now, draining)
 	a.mu.RUnlock()
 
-	if ttlExpired {
+	if scanStatus == 1 {
 		a.handleTrackedPacketTTLExpiry(Enums.PACKET_STREAM_DATA, "Packet TTL expired")
 		return
 	}
-	if retryExceeded {
+	if scanStatus == 2 {
 		a.Close("Max retransmissions exceeded", CloseOptions{SendRST: true})
 		return
 	}
 
-	priorityKinds := a.retransmitPriorityKinds(jobs)
-	for i, j := range jobs {
+	for _, j := range jobs {
 		priority := Enums.DefaultPacketPriority(Enums.PACKET_STREAM_DATA)
 		packetType := uint8(Enums.PACKET_STREAM_DATA)
 
-		if priorityKinds[i] {
+		if j.HighPriority {
 			priority = Enums.DefaultPacketPriority(Enums.PACKET_STREAM_RESEND)
 			packetType = uint8(Enums.PACKET_STREAM_RESEND)
 		}
@@ -2404,7 +2052,7 @@ func (a *ARQ) checkRetransmits() {
 		ok := a.enqueuer.PushTXPacket(
 			priority,
 			packetType,
-			j.sn, 0, 0, j.compressionType, 0, j.data,
+			j.SN, 0, 0, j.CompressionType, 0, j.Data,
 		)
 		if !ok {
 			a.noteDrainQueueFailure(now)
@@ -2412,20 +2060,7 @@ func (a *ARQ) checkRetransmits() {
 		}
 
 		a.mu.Lock()
-		info, exists := a.sndBuf[j.sn]
-		if exists {
-			dataFloor := a.currentDataBaseRTO()
-			info.LastSentAt = now
-			info.Dispatched = false
-			info.Retries++
-			info.SampleEligible = false
-			grownRTO := time.Duration(float64(info.CurrentRTO) * dataRetransmitRTOGrowthFactor)
-			maxRTO := a.maxRTO
-			if draining && maxRTO > drainRTOCap {
-				maxRTO = drainRTOCap
-			}
-			info.CurrentRTO = clampDuration(grownRTO, dataFloor, maxRTO)
-		}
+		a.core.MarkDataRetransmitted(j.SN, now, draining)
 		a.mu.Unlock()
 	}
 
@@ -2438,77 +2073,17 @@ func (a *ARQ) retransmitPriorityKinds(jobs []rtxJob) []bool {
 	if len(jobs) == 0 {
 		return nil
 	}
-
-	kinds := make([]bool, len(jobs))
-	if len(jobs) == 1 {
-		kinds[0] = true
-		return kinds
+	sns := make([]uint16, len(jobs))
+	for i, j := range jobs {
+		sns[i] = j.sn
 	}
-
-	frontBudget := a.windowSize / 10
-	if frontBudget < 1 {
-		frontBudget = 1
-	}
-	if frontBudget > 64 {
-		frontBudget = 64
-	}
-	if frontBudget > len(jobs) {
-		frontBudget = len(jobs)
-	}
-
-	sndNxt := a.sndNxt
-	bestIdx := make([]int, 0, frontBudget)
-	bestDist := make([]uint16, 0, frontBudget)
-
-	insertBest := func(idx int, dist uint16) {
-		pos := len(bestIdx)
-		for pos > 0 {
-			prev := pos - 1
-			prevDist := bestDist[prev]
-			prevIdx := bestIdx[prev]
-			if prevDist > dist || (prevDist == dist && jobs[prevIdx].sn <= jobs[idx].sn) {
-				break
-			}
-			pos--
-		}
-
-		bestIdx = append(bestIdx, 0)
-		bestDist = append(bestDist, 0)
-		copy(bestIdx[pos+1:], bestIdx[pos:])
-		copy(bestDist[pos+1:], bestDist[pos:])
-		bestIdx[pos] = idx
-		bestDist[pos] = dist
-
-		if len(bestIdx) > frontBudget {
-			bestIdx = bestIdx[:frontBudget]
-			bestDist = bestDist[:frontBudget]
-		}
-	}
-
-	for i := range jobs {
-		dist := uint16(sndNxt - jobs[i].sn)
-		if len(bestIdx) < frontBudget {
-			insertBest(i, dist)
-			continue
-		}
-
-		last := len(bestIdx) - 1
-		if dist > bestDist[last] || (dist == bestDist[last] && jobs[i].sn < jobs[bestIdx[last]].sn) {
-			insertBest(i, dist)
-		}
-	}
-
-	for _, idx := range bestIdx {
-		kinds[idx] = true
-	}
-
-	return kinds
+	return a.core.RetransmitPriorityKinds(sns)
 }
 
 func (a *ARQ) handleTerminalRetransmitState(now time.Time) bool {
 	a.mu.Lock()
 	if a.deferredClose {
-		pending := len(a.sndBuf)
+		pending := a.sndBufLenLocked()
 		shouldClose := pending == 0
 		shouldAbort := !a.deferredDeadline.IsZero() && now.After(a.deferredDeadline)
 		stalledFor := time.Duration(0)
@@ -2560,18 +2135,13 @@ func (a *ARQ) handleTerminalRetransmitState(now time.Time) bool {
 		return false
 	}
 
-	// Check for peer-signaled reset termination.
-	// Only trigger on a.rstReceived (peer sent RST to us). Do NOT use
-	// a.state==StateReset here because StateReset is also set by MarkRstSent()
-	// (when WE send RST). That would cause every locally-initiated RST to be
-	// mis-identified as a peer reset, killing the stream immediately before the
-	// RST_ACK arrives.
 	if a.rstReceived && !a.closed {
 		a.mu.Unlock()
 		return a.tryFinalizePeerResetDrain()
 	}
 
-	receiveDrainedForCloseWrite := len(a.rcvBuf) == 0 && a.pendingInbound == 0 && !a.localWritePending
+	sndLen, rcvLen, ctrlLen, _, _, _ := a.core.Counts()
+	receiveDrainedForCloseWrite := rcvLen == 0 && a.pendingInbound == 0 && !a.localWritePending
 	peerFinishedSending := a.closeReadReceived || a.localWriterBroken
 	shouldInitiateCloseWriteAfterEOF := a.IsClient &&
 		((!a.clientEOFAt.IsZero() && now.Sub(a.clientEOFAt) >= 2*time.Second) ||
@@ -2594,7 +2164,7 @@ func (a *ARQ) handleTerminalRetransmitState(now time.Time) bool {
 	}
 
 	if now.Sub(a.lastActivity) > a.inactivityTimeout {
-		hasPending := len(a.sndBuf) > 0 || (a.enableControlReliability && len(a.controlSndBuf) > 0)
+		hasPending := sndLen > 0 || (a.enableControlReliability && ctrlLen > 0)
 		if hasPending {
 			a.lastActivity = now
 			a.mu.Unlock()
@@ -2612,72 +2182,25 @@ func (a *ARQ) handleTerminalRetransmitState(now time.Time) bool {
 
 func (a *ARQ) checkControlRetransmits(now time.Time) {
 	a.mu.Lock()
-
-	for key, info := range a.controlSndBuf {
-		if info.TTL > 0 {
-			if now.Sub(info.CreatedAt) >= info.TTL {
-				delete(a.controlSndBuf, key)
-				a.mu.Unlock()
-				a.handleTrackedPacketTTLExpiry(info.PacketType, "Packet TTL expired")
-				return
-			}
-		} else {
-			maxRetries := a.controlMaxRetries
-			packetTTL := a.controlPacketTTL
-
-			if setupControlPacketTypes[info.PacketType] {
-				if maxRetries < 120 {
-					maxRetries = 120
-				}
-				if packetTTL < 300*time.Second {
-					packetTTL = 300 * time.Second
-				}
-			}
-
-			expiredByTTL := now.Sub(info.CreatedAt) >= packetTTL
-			exceededRetries := info.Retries >= maxRetries
-			if expiredByTTL || exceededRetries {
-				delete(a.controlSndBuf, key)
-				reason := "Control packet expired"
-				if exceededRetries {
-					reason = "Control packet max retransmissions exceeded"
-				}
-				a.mu.Unlock()
-				a.handleTrackedPacketTTLExpiry(info.PacketType, reason)
-				return
-			}
+	reasonKind, expiredPtype, jobs := a.core.ScanControlRetransmits(now)
+	if reasonKind != 0 {
+		a.mu.Unlock()
+		reason := "Packet TTL expired"
+		if reasonKind == 2 {
+			reason = "Control packet expired"
+		} else if reasonKind == 3 {
+			reason = "Control packet max retransmissions exceeded"
 		}
+		a.handleTrackedPacketTTLExpiry(expiredPtype, reason)
+		return
+	}
 
-		if info.TTL == 0 {
-			// no-op: legacy retry ownership remains active for non-TTL packets
-		}
-
-		if !info.Dispatched || now.Sub(info.LastSentAt) < info.CurrentRTO {
-			continue
-		}
-
-		ok := a.enqueuer.PushTXPacket(info.Priority, info.PacketType, info.SequenceNum, info.FragmentID, info.TotalFragments, 0, info.TTL, info.Payload)
+	for _, j := range jobs {
+		ok := a.enqueuer.PushTXPacket(j.Priority, j.PacketType, j.SequenceNum, j.FragmentID, j.TotalFrags, 0, j.TTL, j.Payload)
 		if !ok {
 			continue
 		}
-
-		info.LastSentAt = now
-		info.Dispatched = false
-		info.Retries++
-		info.SampleEligible = false
-		growth := controlRetransmitRTOGrowthFactor
-		floorRto := a.currentControlBaseRTO()
-
-		if setupControlPacketTypes[info.PacketType] {
-			growth = setupControlRTOGrowthFactor
-			altFloor := 350 * time.Millisecond
-			if altFloor < floorRto {
-				floorRto = altFloor
-			}
-		}
-
-		grownRTO := time.Duration(float64(info.CurrentRTO) * growth)
-		info.CurrentRTO = clampDuration(grownRTO, floorRto, a.controlMaxRto)
+		a.core.MarkControlRetransmitted(j.Key, now)
 	}
 	a.mu.Unlock()
 }
@@ -2693,9 +2216,7 @@ func (a *ARQ) finalizeClose(reason string) {
 		return
 	}
 
-	sndBufLen := len(a.sndBuf)
-	rcvBufLen := len(a.rcvBuf)
-	controlSndBufLen := len(a.controlSndBuf)
+	sndBufLen, rcvBufLen, controlSndBufLen, _, _, rcvNxt := a.core.Counts()
 	contiguousReady := a.contiguousReadyLocked()
 	pendingInbound := a.pendingInbound
 	rxQueueLen := len(a.rxChan)
@@ -2717,7 +2238,6 @@ func (a *ARQ) finalizeClose(reason string) {
 	waitingAckFor := a.waitingAckFor
 	deferredClose := a.deferredClose
 	deferredPacket := a.deferredPacket
-	rcvNxt := a.rcvNxt
 	priorReason := a.closeReason
 	ioReady := a.ioReady
 	stopLocalRead := a.stopLocalRead
@@ -2849,7 +2369,7 @@ func (a *ARQ) Close(reason string, opts CloseOptions) {
 		return
 	}
 
-	hasPendingData := len(a.sndBuf) > 0
+	hasPendingData := a.sndBufLenLocked() > 0
 	a.closeReason = reason
 	a.setState(StateReset)
 	a.deferredClose = false

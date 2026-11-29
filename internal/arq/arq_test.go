@@ -11,6 +11,7 @@ import (
 	"time"
 
 	Enums "masterdnsvpn-go/internal/enums"
+	"masterdnsvpn-go/internal/rustbridge"
 )
 
 // MockPacketEnqueuer captures packets sent by ARQ
@@ -558,12 +559,12 @@ func TestARQ_ReceiveAckPurgesQueuedDataCopy(t *testing.T) {
 
 	a := NewARQ(1, 1, enqueuer, nil, 1000, &testLogger{t}, cfg)
 	a.mu.Lock()
-	a.sndBuf[7] = &arqDataItem{
+	a.core.DebugPutSnd(7, rustbridge.ArqDebugDataItem{
 		Data:       []byte("hello"),
 		CreatedAt:  time.Now(),
 		LastSentAt: time.Now(),
 		CurrentRTO: a.rto,
-	}
+	})
 	a.mu.Unlock()
 
 	if !a.ReceiveAck(Enums.PACKET_STREAM_DATA_ACK, 7) {
@@ -647,13 +648,13 @@ func TestARQ_HandleDataNackQueuesImmediateResend(t *testing.T) {
 	})
 
 	a.mu.Lock()
-	a.sndBuf[7] = &arqDataItem{
+	a.core.DebugPutSnd(7, rustbridge.ArqDebugDataItem{
 		Data:            []byte("hello"),
 		CreatedAt:       time.Now(),
 		LastSentAt:      time.Now().Add(-time.Second),
 		CurrentRTO:      a.rto,
 		CompressionType: 3,
-	}
+	})
 	a.mu.Unlock()
 
 	if !a.HandleDataNack(7) {
@@ -670,8 +671,8 @@ func TestARQ_HandleDataNackQueuesImmediateResend(t *testing.T) {
 
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	info := a.sndBuf[7]
-	if info == nil {
+	info, ok := a.core.DebugGetSnd(7)
+	if !ok {
 		t.Fatal("expected sequence 7 to remain tracked")
 	}
 	if info.Retries != 0 {
@@ -692,13 +693,13 @@ func TestARQ_HandleDataNackSuppressesImmediateDuplicateResend(t *testing.T) {
 	})
 
 	a.mu.Lock()
-	a.sndBuf[7] = &arqDataItem{
+	a.core.DebugPutSnd(7, rustbridge.ArqDebugDataItem{
 		Data:            []byte("hello"),
 		CreatedAt:       time.Now(),
 		LastSentAt:      time.Now().Add(-time.Second),
 		CurrentRTO:      a.rto,
 		CompressionType: 3,
-	}
+	})
 	a.mu.Unlock()
 
 	if !a.HandleDataNack(7) {
@@ -974,14 +975,15 @@ func TestARQ_ClearAllQueuesDropsRememberedDataNacks(t *testing.T) {
 		DataNackRepeatSeconds: 2.0,
 	})
 
-	a.noteDataNackSent(10, time.Now())
-	a.noteDataNackSent(11, time.Now())
+	a.core.NackNoteSent(10, time.Now())
+	a.core.NackNoteSent(11, time.Now())
 
 	a.mu.Lock()
 	a.clearAllQueues(true)
-	if len(a.lastDataNackSent) != 0 {
+	_, _, _, nackSentLen, _, _ := a.core.Counts()
+	if nackSentLen != 0 {
 		a.mu.Unlock()
-		t.Fatalf("expected remembered data NACK state to be cleared, got %#v", a.lastDataNackSent)
+		t.Fatalf("expected remembered data NACK state to be cleared, got %d", nackSentLen)
 	}
 	a.mu.Unlock()
 }
@@ -995,22 +997,23 @@ func TestARQ_DataAckUpdatesAdaptiveBaseRTO(t *testing.T) {
 	})
 
 	sentAt := time.Now().Add(-220 * time.Millisecond)
-	a.sndBuf[7] = &arqDataItem{
+	a.core.DebugPutSnd(7, rustbridge.ArqDebugDataItem{
 		Data:           []byte("hello"),
 		CreatedAt:      sentAt,
 		LastSentAt:     sentAt,
 		Dispatched:     true,
 		CurrentRTO:     a.rto,
 		SampleEligible: true,
-	}
+	})
 
 	if !a.ReceiveAck(Enums.PACKET_STREAM_DATA_ACK, 7) {
 		t.Fatal("expected tracked data ack")
 	}
 
 	a.mu.RLock()
-	base := a.dataAdaptiveRTO.currentBase
-	initialized := a.dataAdaptiveRTO.initialized
+	rtoState, _ := a.core.RTOInfo(false)
+	base := rtoState.CurrentBase
+	initialized := rtoState.Initialized
 	a.mu.RUnlock()
 
 	if !initialized {
@@ -1032,23 +1035,23 @@ func TestARQ_DataAckSkipsAdaptiveSampleAfterRetransmit(t *testing.T) {
 		MaxRTO:     0.5,
 	})
 
-	before := a.dataAdaptiveRTO
+	before, _ := a.core.RTOInfo(false)
 	sentAt := time.Now().Add(-220 * time.Millisecond)
-	a.sndBuf[8] = &arqDataItem{
+	a.core.DebugPutSnd(8, rustbridge.ArqDebugDataItem{
 		Data:           []byte("hello"),
 		CreatedAt:      sentAt,
 		LastSentAt:     sentAt,
 		Dispatched:     true,
 		CurrentRTO:     200 * time.Millisecond,
 		SampleEligible: false,
-	}
+	})
 
 	if !a.ReceiveAck(Enums.PACKET_STREAM_DATA_ACK, 8) {
 		t.Fatal("expected tracked data ack")
 	}
 
 	a.mu.RLock()
-	after := a.dataAdaptiveRTO
+	after, _ := a.core.RTOInfo(false)
 	a.mu.RUnlock()
 
 	if after != before {
@@ -1069,7 +1072,7 @@ func TestARQ_ControlAckUpdatesAdaptiveBaseRTO(t *testing.T) {
 
 	key := uint32(Enums.PACKET_STREAM_SYN)<<24 | uint32(3)<<8
 	sentAt := time.Now().Add(-180 * time.Millisecond)
-	a.controlSndBuf[key] = &arqControlItem{
+	a.core.DebugPutCtrl(key, rustbridge.ArqDebugCtrlItem{
 		PacketType:     Enums.PACKET_STREAM_SYN,
 		SequenceNum:    3,
 		AckType:        Enums.PACKET_STREAM_SYN_ACK,
@@ -1078,15 +1081,16 @@ func TestARQ_ControlAckUpdatesAdaptiveBaseRTO(t *testing.T) {
 		Dispatched:     true,
 		CurrentRTO:     a.controlRto,
 		SampleEligible: true,
-	}
+	})
 
 	if !a.ReceiveControlAck(Enums.PACKET_STREAM_SYN_ACK, 3, 0) {
 		t.Fatal("expected tracked control ack")
 	}
 
 	a.mu.RLock()
-	base := a.controlAdaptiveRTO.currentBase
-	initialized := a.controlAdaptiveRTO.initialized
+	ctrlState, _ := a.core.RTOInfo(true)
+	base := ctrlState.CurrentBase
+	initialized := ctrlState.Initialized
 	a.mu.RUnlock()
 
 	if !initialized {
@@ -1223,13 +1227,14 @@ func TestARQ_RetransmitPrioritiesFavorFrontWindow(t *testing.T) {
 		MaxRTO:     0.5,
 	})
 	a.windowSize = 10
+	a.core.SetWindows(10, 0)
 
 	jobs := []rtxJob{
 		{sn: 95},
 		{sn: 99},
 		{sn: 90},
 	}
-	a.sndNxt = 100
+	a.core.SetSndNxt(100)
 
 	priorityKinds := a.retransmitPriorityKinds(jobs)
 	if len(priorityKinds) != len(jobs) {
@@ -1311,7 +1316,7 @@ func TestARQ_ACKHandling(t *testing.T) {
 
 	// Verify it's in sndBuf
 	a.mu.Lock()
-	if _, exists := a.sndBuf[sn]; !exists {
+	if !a.core.HasSnd(sn) {
 		t.Error("packet should be in sndBuf")
 	}
 	a.mu.Unlock()
@@ -1321,7 +1326,7 @@ func TestARQ_ACKHandling(t *testing.T) {
 
 	// Verify it's removed from sndBuf
 	a.mu.Lock()
-	if _, exists := a.sndBuf[sn]; exists {
+	if a.core.HasSnd(sn) {
 		t.Error("packet should be removed from sndBuf after ACK")
 	}
 	a.mu.Unlock()
@@ -1640,9 +1645,9 @@ func TestARQ_WriteLoopFlushesContiguousReceiveBufferInOrder(t *testing.T) {
 	expected := bytes.Join(chunks, nil)
 
 	a.mu.Lock()
-	start := a.rcvNxt
+	start := a.rcvNxtLocked()
 	for i, chunk := range chunks {
-		a.rcvBuf[start+uint16(i)] = append([]byte(nil), chunk...)
+		a.core.DebugPutRcv(start+uint16(i), append([]byte(nil), chunk...))
 	}
 	a.mu.Unlock()
 	a.signalFlushReady()
@@ -1677,12 +1682,12 @@ func TestARQ_WriteErrorQueuesCloseWriteWhileOutboundDataPending(t *testing.T) {
 	conn := &fatalWriteConn{}
 	a := NewARQ(1, 1, enqueuer, conn, 1000, &testLogger{t}, cfg)
 	a.mu.Lock()
-	a.sndBuf[7] = &arqDataItem{
+	a.core.DebugPutSnd(7, rustbridge.ArqDebugDataItem{
 		Data:       []byte("pending outbound"),
 		CreatedAt:  time.Now(),
 		LastSentAt: time.Now(),
 		CurrentRTO: a.rto,
-	}
+	})
 	a.mu.Unlock()
 
 	a.Start()
@@ -1823,14 +1828,14 @@ func TestARQ_CloseReadAckTimeoutEscalatesToRST(t *testing.T) {
 	a.waitingAck = true
 	a.waitingAckFor = Enums.PACKET_STREAM_CLOSE_READ
 	a.ackWaitDeadline = time.Now().Add(-10 * time.Millisecond)
-	a.controlSndBuf[uint32(Enums.PACKET_STREAM_CLOSE_READ)<<24|uint32(closeReadSeq)<<8] = &arqControlItem{
+	a.core.DebugPutCtrl(uint32(Enums.PACKET_STREAM_CLOSE_READ)<<24|uint32(closeReadSeq)<<8, rustbridge.ArqDebugCtrlItem{
 		PacketType:  Enums.PACKET_STREAM_CLOSE_READ,
 		SequenceNum: closeReadSeq,
 		AckType:     Enums.PACKET_STREAM_CLOSE_READ_ACK,
 		CreatedAt:   time.Now(),
 		LastSentAt:  time.Now(),
 		CurrentRTO:  a.controlRto,
-	}
+	})
 	a.mu.Unlock()
 
 	if a.handleTerminalRetransmitState(time.Now()) {
@@ -2001,7 +2006,7 @@ func TestARQ_CloseWriteReceivedSettlesDeferredCloseReadDrain(t *testing.T) {
 	a.deferredClose = true
 	a.deferredPacket = Enums.PACKET_STREAM_CLOSE_READ
 	a.deferredReason = "local eof"
-	a.sndBuf[1] = &arqDataItem{Data: []byte("pending")}
+	a.core.DebugPutSnd(1, rustbridge.ArqDebugDataItem{Data: []byte("pending")})
 	a.mu.Unlock()
 
 	a.MarkCloseWriteReceived()
@@ -2219,11 +2224,12 @@ func TestARQ_ReceiveWindowAllowsTwiceSendWindowOutOfOrder(t *testing.T) {
 
 	a.windowSize = 100
 	a.receiveWindowSize = 200
+	a.core.SetWindows(100, 200)
 
 	a.processReceivedDataBatch([]rxPayload{{sn: 150, data: []byte("in-window")}})
 
 	a.mu.RLock()
-	_, accepted := a.rcvBuf[150]
+	accepted := a.core.HasRcv(150)
 	a.mu.RUnlock()
 	if !accepted {
 		t.Fatal("expected out-of-order packet inside receive window to be buffered")
@@ -2232,7 +2238,7 @@ func TestARQ_ReceiveWindowAllowsTwiceSendWindowOutOfOrder(t *testing.T) {
 	a.processReceivedDataBatch([]rxPayload{{sn: 250, data: []byte("too-far")}})
 
 	a.mu.RLock()
-	_, dropped := a.rcvBuf[250]
+	dropped := a.core.HasRcv(250)
 	a.mu.RUnlock()
 	if dropped {
 		t.Fatal("expected packet beyond receive window to be dropped")
@@ -2292,25 +2298,26 @@ func TestARQ_DataRetransmitDoesNotAdvanceRetryOrRTOWhenEnqueueRejected(t *testin
 
 	now := time.Now()
 	a.mu.Lock()
-	a.sndBuf[9] = &arqDataItem{
+	a.core.DebugPutSnd(9, rustbridge.ArqDebugDataItem{
 		Data:            []byte("payload"),
 		CreatedAt:       now.Add(-time.Second),
 		LastSentAt:      now.Add(-time.Second),
 		Retries:         2,
 		CurrentRTO:      200 * time.Millisecond,
 		CompressionType: 0,
-	}
-	beforeLastSent := a.sndBuf[9].LastSentAt
-	beforeRetries := a.sndBuf[9].Retries
-	beforeRTO := a.sndBuf[9].CurrentRTO
+	})
+	beforeInfo, _ := a.core.DebugGetSnd(9)
+	beforeLastSent := beforeInfo.LastSentAt
+	beforeRetries := beforeInfo.Retries
+	beforeRTO := beforeInfo.CurrentRTO
 	a.mu.Unlock()
 
 	a.checkRetransmits()
 
 	a.mu.RLock()
-	info := a.sndBuf[9]
+	info, ok := a.core.DebugGetSnd(9)
 	a.mu.RUnlock()
-	if info == nil {
+	if !ok {
 		t.Fatal("expected pending data item to remain tracked")
 	}
 	if info.Retries != beforeRetries {
@@ -2334,7 +2341,7 @@ func TestARQ_CheckRetransmitsSkipsUndispatchedData(t *testing.T) {
 	a := NewARQ(1, 1, enq, nil, 1200, nil, cfg)
 
 	now := time.Now()
-	a.sndBuf[9] = &arqDataItem{
+	a.core.DebugPutSnd(9, rustbridge.ArqDebugDataItem{
 		Data:            []byte("queued"),
 		CreatedAt:       now.Add(-time.Second),
 		LastSentAt:      time.Time{},
@@ -2343,7 +2350,7 @@ func TestARQ_CheckRetransmitsSkipsUndispatchedData(t *testing.T) {
 		CurrentRTO:      100 * time.Millisecond,
 		SampleEligible:  true,
 		CompressionType: 0,
-	}
+	})
 
 	a.checkRetransmits()
 
@@ -2364,7 +2371,7 @@ func TestARQ_CheckRetransmitsUsesActualDequeueTime(t *testing.T) {
 	a := NewARQ(1, 1, enq, nil, 1200, nil, cfg)
 
 	now := time.Now()
-	a.sndBuf[9] = &arqDataItem{
+	a.core.DebugPutSnd(9, rustbridge.ArqDebugDataItem{
 		Data:            []byte("queued"),
 		CreatedAt:       now.Add(-time.Second),
 		LastSentAt:      time.Time{},
@@ -2373,7 +2380,7 @@ func TestARQ_CheckRetransmitsUsesActualDequeueTime(t *testing.T) {
 		CurrentRTO:      100 * time.Millisecond,
 		SampleEligible:  true,
 		CompressionType: 0,
-	}
+	})
 
 	a.NoteTXPacketDequeued(Enums.PACKET_STREAM_DATA, 9, 0)
 	a.checkRetransmits()
@@ -2385,7 +2392,10 @@ func TestARQ_CheckRetransmitsUsesActualDequeueTime(t *testing.T) {
 	}
 
 	a.mu.Lock()
-	a.sndBuf[9].LastSentAt = time.Now().Add(-200 * time.Millisecond)
+	cur, _ := a.core.DebugGetSnd(9)
+	cur.Data = []byte("queued")
+	cur.LastSentAt = time.Now().Add(-200 * time.Millisecond)
+	a.core.DebugPutSnd(9, cur)
 	a.mu.Unlock()
 
 	a.checkRetransmits()
@@ -2414,7 +2424,7 @@ func TestARQ_ControlRetransmitDoesNotAdvanceRetryOrRTOWhenEnqueueRejected(t *tes
 	now := time.Now()
 	key := uint32(Enums.PACKET_STREAM_CLOSE_READ)<<24 | uint32(7)<<8
 	a.mu.Lock()
-	a.controlSndBuf[key] = &arqControlItem{
+	a.core.DebugPutCtrl(key, rustbridge.ArqDebugCtrlItem{
 		PacketType:  Enums.PACKET_STREAM_CLOSE_READ,
 		SequenceNum: 7,
 		AckType:     Enums.PACKET_STREAM_CLOSE_READ_ACK,
@@ -2422,18 +2432,19 @@ func TestARQ_ControlRetransmitDoesNotAdvanceRetryOrRTOWhenEnqueueRejected(t *tes
 		LastSentAt:  now.Add(-time.Second),
 		Retries:     3,
 		CurrentRTO:  200 * time.Millisecond,
-	}
-	beforeLastSent := a.controlSndBuf[key].LastSentAt
-	beforeRetries := a.controlSndBuf[key].Retries
-	beforeRTO := a.controlSndBuf[key].CurrentRTO
+	})
+	beforeCtrl, _ := a.core.DebugGetCtrl(key)
+	beforeLastSent := beforeCtrl.LastSentAt
+	beforeRetries := beforeCtrl.Retries
+	beforeRTO := beforeCtrl.CurrentRTO
 	a.mu.Unlock()
 
 	a.checkControlRetransmits(time.Now())
 
 	a.mu.RLock()
-	info := a.controlSndBuf[key]
+	info, ok := a.core.DebugGetCtrl(key)
 	a.mu.RUnlock()
-	if info == nil {
+	if !ok {
 		t.Fatal("expected tracked control packet to remain queued")
 	}
 	if info.Retries != beforeRetries {
@@ -2577,7 +2588,7 @@ func TestARQ_Backpressure(t *testing.T) {
 	// The 9th write should block or at least waitWindowNotFull should trigger.
 	// Since we are in a goroutine in ioLoop, we can check if sndBuf size is 8.
 	a.mu.Lock()
-	sndBufLen := len(a.sndBuf)
+	sndBufLen := a.sndBufLenLocked()
 	a.mu.Unlock()
 	if sndBufLen != 8 {
 		t.Errorf("expected sndBuf size 8, got %d", sndBufLen)
@@ -2645,9 +2656,9 @@ func BenchmarkARQ_WriteLoopFlushContiguousReceiveBuffer(b *testing.B) {
 
 	for i := 0; i < b.N; i++ {
 		a.mu.Lock()
-		start := a.rcvNxt
+		start := a.rcvNxtLocked()
 		for j, chunk := range chunks {
-			a.rcvBuf[start+uint16(j)] = chunk
+			a.core.DebugPutRcv(start+uint16(j), chunk)
 		}
 		a.mu.Unlock()
 		a.signalFlushReady()
