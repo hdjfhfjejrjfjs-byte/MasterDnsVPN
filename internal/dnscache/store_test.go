@@ -82,10 +82,7 @@ func TestStore_Sharding(t *testing.T) {
 	}
 
 	// Verify we didn't exceed a reasonable total (accounting for shard distribution)
-	count := 0
-	for i := 0; i < shardCount; i++ {
-		count += len(s.shards[i].items)
-	}
+	count := s.TotalCount() //H
 
 	// Shards have a limit of maxRecords/shardCount.
 	// If 100/32 = 3, each bucket has max 3 items.
