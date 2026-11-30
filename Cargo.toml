@@ -1,0 +1,28 @@
+[package]
+name = "masterdnsvpn"
+version = "0.1.0"
+edition = "2024"
+description = "Pure-Rust async MasterDnsVPN client and server library built on sing"
+license = "MIT"
+
+[dependencies]
+sing = { git = "https://github.com/hdjfhfjejrjfjs-byte/sing.git", branch = "v5" }
+aes = "0.8"
+aes-gcm = "0.10"
+async-trait = "0.1"
+base64 = "0.22"
+chacha20 = "0.9"
+flate2 = "1.0"
+getrandom = "0.2"
+hex = "0.4"
+lz4_flex = { version = "0.11", default-features = false, features = ["std", "safe-encode", "safe-decode"] }
+md-5 = "0.10"
+parking_lot = "0.12"
+rand = "0.8"
+ruzstd = "0.8"
+sha2 = "0.10"
+subtle = "2.5"
+tokio = { version = "1.43", features = ["rt", "net", "sync", "time", "io-util", "macros"] }
+
+[dev-dependencies]
+tokio = { version = "1.43", features = ["full", "test-util"] }
